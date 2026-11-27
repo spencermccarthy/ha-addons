@@ -1,5 +1,5 @@
 name: eBUS Capture
-version: "0.1.2"
+version: "0.2.0"
 slug: ebus_capture
 description: Durably capture undecoded eBUS telegrams from the C6 + a compact HA sensor context for correlation.
 arch:
@@ -17,6 +17,7 @@ options:
   ebus_host: 172.16.12.216
   poll_secs: 60
   api_port: 9099
+  flow_entity: sensor.heat_pump_building_circuit_flow
   ha_entities:
     - "outsidetemp:sensor.micro_ebusd_broadcast_outsidetemp"
     - "flowtemp:sensor.micro_ebusd_hmu_flowtemp"
@@ -29,5 +30,6 @@ schema:
   ebus_host: str
   poll_secs: int
   api_port: port
+  flow_entity: "str?"
   ha_entities:
     - str

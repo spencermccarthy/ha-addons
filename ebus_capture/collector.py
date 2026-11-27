@@ -14,7 +14,13 @@ def load_config():
         "api_port": int(os.environ.get("API_PORT", "9099")),
         "ha_entities": [tuple(e.split(":", 1)) for e in ents],
         "db_path": os.environ.get("EBUS_DB", "/data/telegrams.sqlite"),
+        "flow_entity": _opt(os.environ.get("FLOW_ENTITY", "")),
     }
+
+
+def _opt(v):
+    v = (v or "").strip()
+    return "" if v.lower() in ("", "null", "none") else v
 
 
 def init_db(path):
@@ -25,6 +31,7 @@ def init_db(path):
         qq TEXT, zz TEXT, pb TEXT, sb TEXT, mdata TEXT, payload TEXT,
         UNIQUE(device_time, key, payload))""")
     conn.execute("CREATE INDEX IF NOT EXISTS ix_telegram_key ON telegram(key, wall_ts)")
+    conn.execute("CREATE INDEX IF NOT EXISTS ix_telegram_wall ON telegram(wall_ts)")
     conn.execute("""CREATE TABLE IF NOT EXISTS ha_context (
         wall_ts INTEGER PRIMARY KEY, outsidetemp REAL, flowtemp REAL,
         returntemp REAL, roomtemp REAL, compressor_rps REAL,
@@ -63,6 +70,65 @@ def ingest_log(conn, entries, now_ts):
         n += cur.rowcount
     conn.commit()
     return n
+
+
+# Building-circuit flow: hmu -> VWZ AI (76) b512, master data 13 00 PP LL HH xx.
+# PP = water pressure in 0.1 bar, HHLL = flow in l/h, xx = state byte (0/3/5/6,
+# meaning not established). Same decode as john30/ebusd-configuration issue 689.
+# Checked 2026-11-27 against
+# the VWZ AI Live Monitor (panel 1783 l/h, bus 1786) and hmu FlowPressure.
+_FLOW_LO, _FLOW_HI = "76b512:1300", "76b512:1301"
+
+
+def decode_flow(mdata):
+    if not mdata or len(mdata) < 10 or not mdata.startswith("1300"):
+        return None
+    try:
+        pressure = int(mdata[4:6], 16)
+        flow = int(mdata[8:10] + mdata[6:8], 16)
+    except ValueError:
+        return None
+    state = int(mdata[10:12], 16) if len(mdata) >= 12 else None
+    return {"flow_lph": flow, "pressure_bar": pressure / 10, "state": state}
+
+
+def _flow_rows(conn, frm, to, limit, newest_first):
+    # "+key" keeps SQLite on the wall_ts index: the key range alone spans
+    # every flow telegram ever captured.
+    order = "DESC" if newest_first else "ASC"
+    cur = conn.execute(
+        "SELECT wall_ts, device_time, mdata FROM telegram"
+        " WHERE wall_ts BETWEEN ? AND ? AND +key >= ? AND +key < ?"
+        f" ORDER BY wall_ts {order}, device_time {order} LIMIT ?",
+        (frm, to, _FLOW_LO, _FLOW_HI, limit))
+    out = []
+    for wall_ts, device_time, mdata in cur.fetchall():
+        d = decode_flow(mdata)
+        if d:
+            d.update(wall_ts=wall_ts, device_time=device_time)
+            out.append(d)
+    return out
+
+
+def latest_flow(conn, now, max_age=300):
+    rows = _flow_rows(conn, now - max_age, now, 1, True)
+    if not rows:
+        return None
+    rows[0]["age_s"] = now - rows[0]["wall_ts"]
+    return rows[0]
+
+
+def publish_flow(flow, entity, post_state):
+    """Push the latest flow to HA as a sensor state (unavailable when stale)."""
+    attrs = {"unit_of_measurement": "L/h", "state_class": "measurement",
+             "icon": "mdi:waves-arrow-right",
+             "friendly_name": "Heat pump building circuit flow",
+             "source": "ebus_capture 76 b512 13"}
+    if flow is None:
+        post_state(entity, "unavailable", attrs)
+        return
+    attrs["pressure_bar"] = flow["pressure_bar"]
+    post_state(entity, flow["flow_lph"], attrs)
 
 
 _CONTEXT_COLS = {"outsidetemp", "flowtemp", "returntemp", "roomtemp",
@@ -104,16 +170,27 @@ def _supervisor_get_state(entity_id):
         return json.loads(r.read().decode()).get("state")
 
 
+def _supervisor_post_state(entity_id, state, attributes):
+    body = json.dumps({"state": state, "attributes": attributes}).encode()
+    req = urllib.request.Request(
+        "http://supervisor/core/api/states/" + entity_id, data=body, method="POST",
+        headers={"Authorization": "Bearer " + os.environ.get("SUPERVISOR_TOKEN", ""),
+                 "Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=10) as r:
+        r.read()
+
+
 def _rows(conn, sql, args=()):
     cur = conn.execute(sql, args)
     cols = [d[0] for d in cur.description]
     return [dict(zip(cols, r)) for r in cur.fetchall()]
 
 
-def api_response(conn, path):
+def api_response(conn, path, now=None):
     parts = urllib.parse.urlsplit(path)
     p = parts.path
     q = urllib.parse.parse_qs(parts.query)
+    now = int(time.time()) if now is None else now
     if p == "/health":
         tr = conn.execute("SELECT COUNT(*) FROM telegram").fetchone()[0]
         cr = conn.execute("SELECT COUNT(*) FROM ha_context").fetchone()[0]
@@ -134,6 +211,15 @@ def api_response(conn, path):
         to = int(q.get("to", ["9999999999"])[0])
         return 200, _rows(conn,
             "SELECT * FROM ha_context WHERE wall_ts BETWEEN ? AND ? ORDER BY wall_ts", (frm, to))
+    if p == "/flow":
+        max_age = int(q.get("max_age", ["300"])[0])
+        f = latest_flow(conn, now, max_age)
+        return 200, dict(f, ok=True) if f else {"ok": False}
+    if p == "/flow/history":
+        frm = int(q.get("from", [str(now - 86400)])[0])
+        to = int(q.get("to", [str(now)])[0])
+        limit = int(q.get("limit", ["20000"])[0])
+        return 200, _flow_rows(conn, frm, to, limit, False)
     return 404, {"error": "not found"}
 
 
@@ -169,10 +255,15 @@ def _c6_get_log(host):
         return json.loads(r.read().decode()).get("entries", [])
 
 
-def poll_once(conn, cfg, get_log, get_state, now):
+def poll_once(conn, cfg, get_log, get_state, now, post_state=None):
     n = ingest_log(conn, get_log(), now)
     ctx = fetch_ha_context(cfg["ha_entities"], get_state)
     insert_context(conn, now, ctx)
+    if post_state and cfg.get("flow_entity"):
+        try:
+            publish_flow(latest_flow(conn, now), cfg["flow_entity"], post_state)
+        except Exception as e:
+            print(f"ebus_capture: flow publish error: {e}", flush=True)
     return n, ctx
 
 
@@ -187,7 +278,8 @@ def main():
         try:
             n, _ = poll_once(conn, cfg,
                              lambda: _c6_get_log(cfg["ebus_host"]),
-                             _supervisor_get_state, int(time.time()))
+                             _supervisor_get_state, int(time.time()),
+                             _supervisor_post_state)
             if n:
                 print(f"ebus_capture: +{n} telegram row(s)", flush=True)
         except Exception as e:
