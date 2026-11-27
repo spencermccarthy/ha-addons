@@ -40,7 +40,7 @@ floats; `statuscode` as text.
 | `GET /keys` | distinct telegram keys with counts + span |
 | `GET /history/<key>?limit=N` | payload time-series for a key (newest first) |
 | `GET /context?from=&to=` | HA context rows in a time range |
-| `GET /flow?max_age=300` | latest building-circuit flow: `{ok, flow_lph, pressure_bar, state, wall_ts, age_s}`, or `{ok:false}` if none within `max_age` seconds |
+| `GET /flow?max_age=300` | latest building-circuit flow: `{ok, flow_lph, pressure_bar, state, flags, defrost, wall_ts, age_s}`, or `{ok:false}` if none within `max_age` seconds |
 | `GET /flow/history?from=&to=&limit=` | decoded flow rows, oldest first (default: last 24 h, 20,000 rows) |
 | `GET /registers` | one row per heat pump register read on demand: `{reg, name, kind, value, raw, unit, min, max, step, text, inferred, reads, first_ts, wall_ts, previous}` |
 | `GET /registers/<ttrr>?limit=N` | every decoded read of one register (e.g. `3444`), newest first |
@@ -48,11 +48,12 @@ floats; `statuscode` as text.
 ## Building-circuit flow sensor
 
 The heat pump sends its water flow to the VWZ AI in an undecoded telegram
-(`03 → 76`, `b512`, master data `13 00 PP LL HH SS`: PP = pressure in 0.1 bar,
+(`03 → 76`, `b512`, master data `13 FF PP LL HH SS`: FF = 00 normally and 04
+during defrost, PP = pressure in 0.1 bar,
 HHLL = flow in l/h, SS = state byte). This is the decode proposed in
 john30/ebusd-configuration issue 689. After every poll the add-on writes the
 newest value to the HA entity named in `flow_entity`
-(default `sensor.heat_pump_building_circuit_flow`, unit L/h, pressure as an
+(default `sensor.heat_pump_building_circuit_flow`, unit L/h, pressure and `defrost` as
 attribute), or `unavailable` if nothing arrived in the last 5 minutes. Set
 `flow_entity` to an empty string to turn this off. The entity is set through
 the HA states API, so it has no unique ID and reappears within one poll after

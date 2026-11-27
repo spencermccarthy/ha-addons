@@ -1,5 +1,5 @@
 name: eBUS Capture
-version: "0.3.0"
+version: "0.3.1"
 slug: ebus_capture
 description: Durably capture undecoded eBUS telegrams from the C6 + a compact HA sensor context for correlation.
 arch:

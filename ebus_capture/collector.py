@@ -78,19 +78,23 @@ def ingest_log(conn, entries, now_ts):
 # meaning not established). Same decode as john30/ebusd-configuration issue 689.
 # Checked 2026-11-27 against
 # the VWZ AI Live Monitor (panel 1783 l/h, bus 1786) and hmu FlowPressure.
-_FLOW_LO, _FLOW_HI = "76b512:1300", "76b512:1301"
+# The byte after 13 is 00 normally and 04 during defrost (seen on HMU SW0902,
+# 2026-11: 1,195 frames in 49 episodes, all lining up with deicing).
+_FLOW_LO, _FLOW_HI = "76b512:13", "76b512:14"
 
 
 def decode_flow(mdata):
-    if not mdata or len(mdata) < 10 or not mdata.startswith("1300"):
+    if not mdata or len(mdata) < 10 or not mdata.startswith("13"):
         return None
     try:
+        flags = int(mdata[2:4], 16)
         pressure = int(mdata[4:6], 16)
         flow = int(mdata[8:10] + mdata[6:8], 16)
+        state = int(mdata[10:12], 16) if len(mdata) >= 12 else None
     except ValueError:
         return None
-    state = int(mdata[10:12], 16) if len(mdata) >= 12 else None
-    return {"flow_lph": flow, "pressure_bar": pressure / 10, "state": state}
+    return {"flow_lph": flow, "pressure_bar": pressure / 10, "state": state,
+            "flags": flags, "defrost": bool(flags & 0x04)}
 
 
 def _flow_rows(conn, frm, to, limit, newest_first):
@@ -129,6 +133,7 @@ def publish_flow(flow, entity, post_state):
         post_state(entity, "unavailable", attrs)
         return
     attrs["pressure_bar"] = flow["pressure_bar"]
+    attrs["defrost"] = flow["defrost"]
     post_state(entity, flow["flow_lph"], attrs)
 
 

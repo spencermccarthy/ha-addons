@@ -19,7 +19,11 @@ class TestFlow(unittest.TestCase):
 
     def test_decode(self):
         self.assertEqual(collector.decode_flow("13000efa0600"),
-                         {"flow_lph": 1786, "pressure_bar": 1.4, "state": 0})
+                         {"flow_lph": 1786, "pressure_bar": 1.4, "state": 0,
+                          "flags": 0, "defrost": False})
+        d = collector.decode_flow("130412bd0500")
+        self.assertEqual((d["flow_lph"], d["pressure_bar"], d["defrost"]),
+                         (1469, 1.8, True))
         self.assertEqual(collector.decode_flow("130013000006")["flow_lph"], 0)
         self.assertIsNone(collector.decode_flow("0f00"))
         self.assertIsNone(collector.decode_flow(""))
@@ -28,6 +32,15 @@ class TestFlow(unittest.TestCase):
         f = collector.latest_flow(self.conn, now=1010)
         self.assertEqual(f["flow_lph"], 1786)
         self.assertEqual(f["age_s"], 10)
+
+    def test_defrost_frame_is_latest_and_in_history(self):
+        collector.ingest_log(self.conn, [
+            {"log": "ebusd: received unknown 0376b512061304120a0700 / 0200ff",
+             "time": 1500, "severity": 2}], now_ts=1060)
+        f = collector.latest_flow(self.conn, now=1065)
+        self.assertEqual((f["flow_lph"], f["defrost"]), (1802, True))
+        st, body = collector.api_response(self.conn, "/flow/history?from=0&to=2000")
+        self.assertEqual([r["defrost"] for r in body], [False, False, True])
 
     def test_latest_none_when_stale(self):
         self.assertIsNone(collector.latest_flow(self.conn, now=5000))
