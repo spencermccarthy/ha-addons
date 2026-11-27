@@ -15,6 +15,7 @@ def load_config():
         "ha_entities": [tuple(e.split(":", 1)) for e in ents],
         "db_path": os.environ.get("EBUS_DB", "/data/telegrams.sqlite"),
         "flow_entity": _opt(os.environ.get("FLOW_ENTITY", "")),
+        "hwc_mode_entity": _opt(os.environ.get("HWC_MODE_ENTITY", "")),
     }
 
 
@@ -131,6 +132,143 @@ def publish_flow(flow, entity, post_state):
     post_state(entity, flow["flow_lph"], attrs)
 
 
+# Heat pump registers read on demand: the VWZ AI display asks the heat pump
+# (ZZ 08) for a register whenever a screen showing it is opened. Master data
+# 05 XX TT RR (XX differs per read and is echoed in the reply, TT = table,
+# RR = register). Reply after the echo:
+#   02 <type> <value LE16> <min LE16> <max LE16> <step>   settings, signed
+#   08 <type> <value LE32>                                live values, signed
+# "div" scales the raw value and is set only where the upstream definition
+# (john30/ebusd-configuration 08.hmu.HW5103) gives it. "inferred" names were
+# guessed from the value range and are not confirmed against the screen.
+_REG_LO, _REG_HI = "08b51a:05", "08b51a:06"
+REGISTERS = {
+    "3200": {"name": "YieldHcDay", "unit": "kWh", "div": 10},
+    "3201": {"name": "YieldCoolDay", "unit": "kWh", "div": 10},
+    "3202": {"name": "YieldHwcDay", "unit": "kWh", "div": 10},
+    "3207": {"name": "TargetTempHwc"},
+    "320e": {"name": "YieldHcMonth", "unit": "kWh", "div": 10},
+    "320f": {"name": "CopHcMonth", "div": 10},
+    "3210": {"name": "YieldHc", "unit": "kWh"},
+    "3211": {"name": "CopHc", "div": 10},
+    "3212": {"name": "YieldHwcMonth", "unit": "kWh", "div": 10},
+    "3213": {"name": "CopHwcMonth", "div": 10},
+    "3216": {"name": "YieldHwc", "unit": "kWh"},
+    "3217": {"name": "CopHwc", "div": 10},
+    "321e": {"name": "CompressorBlocktime", "unit": "min"},
+    "321f": {"name": "SupplyTempWeighted"},
+    "3220": {"name": "FlowTemp"},
+    "3221": {"name": "EnergyIntegral", "unit": "°min"},
+    "3223": {"name": "CurrentYieldPower", "unit": "kW", "div": 10},
+    "3224": {"name": "CurrentConsumedPower", "unit": "kW", "div": 10},
+    "3225": {"name": "CurrentCompressorUtil"},
+    "323c": {"name": "BuildingCircuitFlow", "unit": "l/h"},
+    "323d": {"name": "FlowPressure"},
+    "324d": {"name": "TotalEnergyUsage", "unit": "kWh"},
+    "331e": {"name": "ImmersionHeaterMode", "values": {0: "off", 1: "on"}},
+    "3443": {"name": "CompressorHysteresisHc"},
+    "3444": {"name": "HwcMode", "values": {0: "eco", 1: "normal", 2: "balance"}},
+    "3539": {"name": "HwcChargeHysteresis"},
+    "3316": {"name": "BuildingPumpConfigA", "unit": "%", "inferred": True},
+    "3317": {"name": "BuildingPumpConfigB", "unit": "%", "inferred": True},
+    "331f": {"name": "CurrentLimit", "unit": "A", "inferred": True},
+    "341e": {"name": "CompressorStartHeating", "unit": "°min", "inferred": True},
+    "341f": {"name": "MaxRemainingFeedHead", "unit": "mbar", "inferred": True},
+    "3421": {"name": "CompressorStartCooling", "unit": "°min", "inferred": True},
+    "3428": {"name": "QuietModeLimit", "unit": "%", "inferred": True},
+}
+HWC_MODE_REG = "3444"
+
+
+def _le_signed(hexstr):
+    return int.from_bytes(bytes.fromhex(hexstr), "little", signed=True)
+
+
+def decode_register(mdata, payload):
+    """Decode one on-demand register read, or None if it isn't one."""
+    if not mdata or len(mdata) != 8 or not mdata.startswith("05"):
+        return None
+    if not payload or len(payload) < 6 or payload[0:2] != mdata[2:4]:
+        return None
+    kind = payload[2:4]
+    try:
+        if kind == "02" and len(payload) >= 20:
+            out = {"kind": "setting", "raw": _le_signed(payload[6:10]),
+                   "min": _le_signed(payload[10:14]),
+                   "max": _le_signed(payload[14:18]),
+                   "step": int(payload[18:20], 16)}
+        elif kind == "08" and len(payload) >= 14:
+            out = {"kind": "live", "raw": _le_signed(payload[6:14])}
+        else:
+            return None
+    except ValueError:
+        return None
+    reg = mdata[4:8]
+    info = REGISTERS.get(reg, {})
+    out.update(reg=reg, type=payload[4:6], name=info.get("name"),
+               unit=info.get("unit"), inferred=bool(info.get("inferred")))
+    div = info.get("div")
+    out["value"] = out["raw"] / div if div else out["raw"]
+    if "values" in info:
+        out["text"] = info["values"].get(out["raw"])
+    return out
+
+
+def _register_rows(conn, reg=None, limit=100000):
+    """Decoded register reads, newest first, optionally for one register."""
+    cur = conn.execute(
+        "SELECT wall_ts, device_time, mdata, payload FROM telegram"
+        " WHERE key >= ? AND key < ? ORDER BY wall_ts DESC, device_time DESC",
+        (_REG_LO, _REG_HI))
+    out = []
+    for wall_ts, device_time, mdata, payload in cur:
+        if reg and (mdata or "")[4:8] != reg:
+            continue
+        d = decode_register(mdata, payload)
+        if d:
+            d["wall_ts"] = wall_ts
+            out.append(d)
+            if len(out) >= limit:
+                break
+    return out
+
+
+def latest_registers(conn):
+    """One row per register: newest read, read count, and the value before
+    the last change (settings only move when someone changes them)."""
+    regs = {}
+    for d in _register_rows(conn):
+        cur = regs.get(d["reg"])
+        if cur is None:
+            d.update(reads=1, first_ts=d["wall_ts"])
+            regs[d["reg"]] = d
+            continue
+        cur["reads"] += 1
+        cur["first_ts"] = d["wall_ts"]
+        if "previous" not in cur and d["raw"] != cur["raw"]:
+            cur["previous"] = d["value"]
+            cur["changed_after_ts"] = d["wall_ts"]
+    return [regs[k] for k in sorted(regs)]
+
+
+def latest_register(conn, reg):
+    rows = _register_rows(conn, reg, 1)
+    return rows[0] if rows else None
+
+
+def publish_hwc_mode(reading, entity, post_state):
+    """Push the hot water mode to HA. It only crosses the bus when its screen
+    is opened on the VWZ AI, so the last value seen is kept, with its age."""
+    attrs = {"icon": "mdi:water-boiler", "friendly_name": "Heat pump hot water mode",
+             "source": "ebus_capture 08 b51a 05 xx 34 44"}
+    if reading is None:
+        post_state(entity, "unknown", attrs)
+        return
+    attrs["last_read"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(reading["wall_ts"]))
+    attrs["raw"] = reading["raw"]
+    post_state(entity, reading.get("text") or str(reading["raw"]), attrs)
+
+
 _CONTEXT_COLS = {"outsidetemp", "flowtemp", "returntemp", "roomtemp",
                  "compressor_rps", "power_kw", "statuscode"}
 
@@ -220,6 +358,12 @@ def api_response(conn, path, now=None):
         to = int(q.get("to", [str(now)])[0])
         limit = int(q.get("limit", ["20000"])[0])
         return 200, _flow_rows(conn, frm, to, limit, False)
+    if p == "/registers":
+        return 200, latest_registers(conn)
+    if p.startswith("/registers/"):
+        reg = urllib.parse.unquote(p[len("/registers/"):]).lower()
+        limit = int(q.get("limit", ["500"])[0])
+        return 200, _register_rows(conn, reg, limit)
     return 404, {"error": "not found"}
 
 
@@ -264,6 +408,12 @@ def poll_once(conn, cfg, get_log, get_state, now, post_state=None):
             publish_flow(latest_flow(conn, now), cfg["flow_entity"], post_state)
         except Exception as e:
             print(f"ebus_capture: flow publish error: {e}", flush=True)
+    if post_state and cfg.get("hwc_mode_entity"):
+        try:
+            publish_hwc_mode(latest_register(conn, HWC_MODE_REG),
+                             cfg["hwc_mode_entity"], post_state)
+        except Exception as e:
+            print(f"ebus_capture: hot water mode publish error: {e}", flush=True)
     return n, ctx
 
 

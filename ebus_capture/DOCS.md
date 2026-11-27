@@ -24,6 +24,8 @@ Every `poll_secs` (default 60) it:
 | `ebus_host` | `172.16.12.216` | C6 adapter IP/host |
 | `poll_secs` | `60` | poll interval |
 | `api_port` | `9099` | read API port (host-mapped) |
+| `flow_entity` | `sensor.heat_pump_building_circuit_flow` | HA entity for the decoded flow; empty to disable |
+| `hwc_mode_entity` | `sensor.heat_pump_hot_water_mode` | HA entity for the hot water mode; empty to disable |
 | `ha_entities` | see below | `col:entity_id` list captured each poll |
 
 Default `ha_entities` map to columns `outsidetemp, flowtemp, returntemp,
@@ -40,6 +42,8 @@ floats; `statuscode` as text.
 | `GET /context?from=&to=` | HA context rows in a time range |
 | `GET /flow?max_age=300` | latest building-circuit flow: `{ok, flow_lph, pressure_bar, state, wall_ts, age_s}`, or `{ok:false}` if none within `max_age` seconds |
 | `GET /flow/history?from=&to=&limit=` | decoded flow rows, oldest first (default: last 24 h, 20,000 rows) |
+| `GET /registers` | one row per heat pump register read on demand: `{reg, name, kind, value, raw, unit, min, max, step, text, inferred, reads, first_ts, wall_ts, previous}` |
+| `GET /registers/<ttrr>?limit=N` | every decoded read of one register (e.g. `3444`), newest first |
 
 ## Building-circuit flow sensor
 
@@ -54,6 +58,24 @@ attribute), or `unavailable` if nothing arrived in the last 5 minutes. Set
 the HA states API, so it has no unique ID and reappears within one poll after
 an HA restart. `wall_ts` is the poll time, so readings are accurate to one
 `poll_secs`.
+
+## Registers read on demand (VWZ AI screens)
+
+When a screen is opened on the VWZ AI display it asks the heat pump for the
+values on it (`→ 08`, `b51a`, master data `05 XX TT RR`: XX changes per read,
+TT = table, RR = register). The reply holds the value, and for settings the
+allowed minimum, maximum and step. `/registers` groups these reads by register
+and names the ones that are known (`REGISTERS` in `collector.py`). Names
+marked `inferred` were guessed from the range and are not confirmed. `value`
+is scaled only where the upstream ebusd definition gives a divisor; otherwise
+it equals `raw`. `previous` appears when an older read had a different value.
+
+The hot water mode (register `3444`: eco, normal, balance) is also written to
+the HA entity named in `hwc_mode_entity` (default
+`sensor.heat_pump_hot_water_mode`) after every poll, with `last_read` as an
+attribute. It is only as fresh as the last time its screen was opened, and
+reads `unknown` until that has happened once. Set the option to an empty
+string to turn it off.
 
 Consumed by the `ebus` skill: `ebus keys`, `ebus history <key>`,
 `ebus correlate <key>` (set `EBUS_CAPTURE_URL` to `http://<ha-host>:9099`).
